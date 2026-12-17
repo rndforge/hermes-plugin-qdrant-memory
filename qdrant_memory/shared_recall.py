@@ -45,8 +45,8 @@ def _validate_shared_number(key, number, maximum):
         raise ValueError("Invalid shared read limit")
 
 
-def _validate_shared_space(item, seen):
-    """Validate one explicit space grant; tokens stay in the environment."""
+def validate_shared_space(item, seen):
+    """Validate one explicit space grant for recall or writes; tokens stay in the environment."""
     if not isinstance(item, dict) or set(item) != {
         "space_id",
         "visibility",
@@ -59,7 +59,7 @@ def _validate_shared_space(item, seen):
         raise ValueError("Shared spaces must be nonempty and unique")
     seen.add(space)
     if item["visibility"] not in {"shared", "project"}:
-        raise ValueError("Native shared reader rejects private grants")
+        raise ValueError("Native shared access rejects private grants")
     validate_loopback_url(item["url"])
     if not isinstance(item["token_env"], str) or not re.fullmatch(
         r"[A-Z][A-Z0-9_]{2,63}", item["token_env"]
@@ -84,11 +84,12 @@ def validate_shared_read(value):
         raise ValueError("Expected one to eight explicit shared spaces")
     seen = set()
     for item in spaces:
-        _validate_shared_space(item, seen)
+        validate_shared_space(item, seen)
 
 
 _RENDER_KEYS = ("visibility", "space_id", "memory_id", "version", "created_by", "updated_by")
-_RENDER_TEXT_CHARS = 500
+# Shared recall shows at most this much of a record; shared writes default to and cap at it.
+RECALL_TEXT_CHARS = 500
 _RENDER_VALUE_CHARS = 256
 
 
@@ -101,7 +102,7 @@ def _render_item(row):
         not isinstance(value, str) or len(value) > _RENDER_VALUE_CHARS for value in item.values()
     ):
         return None
-    return {**item, "text": row.get("text", "")[:_RENDER_TEXT_CHARS]}
+    return {**item, "text": row.get("text", "")[:RECALL_TEXT_CHARS]}
 
 
 def _render_candidate(item, selected, header, max_chars):

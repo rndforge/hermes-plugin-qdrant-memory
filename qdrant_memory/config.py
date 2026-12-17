@@ -135,8 +135,10 @@ def validate(cfg):
     validate_numbers(cfg, emb)
     validate_search_scope(cfg)
     from .shared_recall import validate_shared_read
+    from .shared_write import validate_shared_write
 
     validate_shared_read(cfg.get("shared_read"))
+    validate_shared_write(cfg.get("shared_write"))
 
 
 def validate_llm(llm):
