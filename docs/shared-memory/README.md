@@ -168,14 +168,17 @@ A Native Provider profile can write into exactly one configured `shared` or
 Extraction, prefetch, compression and session end never write shared data, and
 the shared text is not stored in the profile's private memory. This is off by
 default. Add an optional `shared_write` block to the profile's
-`qdrant-memory.json`. Enable `shared_read` for the same space as well: recall
-shows each shared record's `memory_id` and `version`, which update and delete
-need.
+`qdrant-memory.json`. Make `shared_write.space_id` one of the enabled
+`shared_read` spaces: shared recall shows each record's `memory_id` and
+`version`, which update and delete need, and `include_tool_search` adds them to
+`qdrant_memory_search` results. Otherwise the provider logs a warning when it
+starts.
 
 ```json
 {
   "shared_read": {
     "enabled": true,
+    "include_tool_search": true,
     "spaces": [
       {"space_id": "projects", "visibility": "project",
        "url": "http://127.0.0.1:8765", "token_env": "QDRANT_MEMORY_PROJECTS_TOKEN"}
@@ -194,7 +197,7 @@ need.
 | Field | Default | Contract |
 | --- | --- | --- |
 | `enabled` | false | Boolean. An enabled block requires the next four fields. |
-| `space_id` | — | Nonempty, at most 256 characters. Must name the space of the credential's grant. |
+| `space_id` | — | Nonempty, at most 256 characters. The space of the credential's grant; the first add checks it (below). |
 | `visibility` | — | `shared` or `project`, as in the grant. `private` is rejected. |
 | `url` | — | Literal loopback `http://127.0.0.1:<port>`, validated like `shared_read` URLs. |
 | `token_env` | — | Name of the credential variable (`^[A-Z][A-Z0-9_]{2,63}$`), never the token. |
@@ -204,8 +207,16 @@ need.
 An invalid block fails configuration loading, like an invalid `shared_read`
 block. Give the credential a grant with
 `permission: write` for that one space. The Owner, not the configuration,
-binds the space, owner and principal to the credential. One token may serve
-both blocks. Provide it through the profile's Hermes secret scope. The provider
+binds the space, owner and principal to the credential. Its add receipt names
+no space, so until one add is confirmed, the provider searches the new record
+with the same token and compares its `space_id` and `visibility` with this
+block. A match confirms the writer for the rest of the provider's life. If the
+record is not found, the next add checks again. A mismatch means the record was
+stored in the grant's space: the agent gets a `SharedSpaceMismatchError` with
+the record's ID, the provider logs a warning, withdraws the three tools and
+refuses every further call until the operator fixes `shared_write` or the
+token. Update and delete need no check: the Owner refuses IDs outside the
+token's space. One token may serve both blocks. Provide it through the profile's Hermes secret scope. The provider
 resolves it for each call, never writes it to a file and never logs it.
 
 When the block is enabled and the credential resolves in the profile, the
@@ -227,10 +238,21 @@ leaves. Each call then sends one Owner request (`qdrant_memory_add`,
 `request_id`, outside the private Runtime lock.
 
 The agent receives `{"action", "id", "version"}`. `SKIP` means the same text
-already exists and returns that record. A stale `expected_version` returns a
-`SharedConflictError` (HTTP 409) that tells the agent to recall or search again.
-A lost answer returns a retryable error: the write may or may not have been
-applied, so search before retrying.
+already exists and returns that record. Errors carry `type`, `retryable` and a
+fixed message:
+
+- A stale `expected_version` returns `SharedConflictError` (HTTP 409), not
+  retryable as is: recall the record again and use its current version.
+- A refused connection or a connect timeout means nothing was written. It is
+  retryable.
+- Any other transport failure, such as a read timeout or a connection closed
+  after the request was sent, leaves the outcome unknown. It is retryable after
+  the agent recalls the record again.
+- A non-JSON, oversized or malformed answer also leaves the outcome unknown. It
+  is not retryable.
+- Other Owner refusals keep their type only when the provider knows it
+  (`PermissionError`, `SharedRecoveryRequiredError`, `CredentialContentError`,
+  `ValueError`). Anything else is a generic `SharedClientError`.
 
 Hermes requests tool schemas per provider, not per session, so every session of
 the profile lists the tools. As with shared recall, only sessions of the
