@@ -1431,15 +1431,15 @@ class QdrantMemoryProvider(MemoryProvider):
         if not bound:
             settings = load_config(active_home(), self.overrides, resolve_secrets=False)
             writer = SharedWriter.from_settings(settings.get("shared_write"), secret_reader=secret)
-        if writer is None or writer.disabled:
+        if writer is None:
             return None
         try:
-            available = writer.token() is not None
+            token = writer.token()
         except RuntimeError:
             # Hermes raises UnscopedSecretError (a RuntimeError) when a multiplexing
             # process reads a credential outside any profile scope.
-            available = False
-        if not available:
+            token = None
+        if token is None:
             with self._condition:
                 warn, self._shared_write_warned = not self._shared_write_warned, True
             if warn:
@@ -1447,6 +1447,8 @@ class QdrantMemoryProvider(MemoryProvider):
                     "qdrant-memory shared_write is enabled but its credential is unavailable; "
                     "the shared write tools are not offered"
                 )
+            return None
+        if writer.disabled_for(token):
             return None
         return writer
 
