@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 from agent.memory_manager import MemoryManager
 
+from qdrant_memory import provider as provider_module
+from qdrant_memory import shared_write
 from qdrant_memory.config import validate
 from qdrant_memory.provider import QdrantMemoryProvider
 from qdrant_memory.shared_service import SharedOwner, make_server
@@ -40,6 +42,12 @@ SHARED_READ = {
     ],
 }
 MATCHING_ROW = {"id": "m1", "space_id": "projects", "visibility": "project"}
+
+
+@pytest.fixture(autouse=True)
+def fresh_verdicts(monkeypatch):
+    """Start every test with no space verdict in this process."""
+    monkeypatch.setattr(shared_write, "_verdicts", {})
 
 
 def settings(url=SHARED_URL, **extra):
@@ -409,8 +417,17 @@ def test_arguments_and_text_limit_are_checked_before_sending(monkeypatch):
     assert [name for name, _ in sent] == ["qdrant_memory_add", "qdrant_memory_search"]
 
 
-def test_credentials_are_rejected_before_the_owner_is_contacted(monkeypatch):
-    """The shared client screens text before any request leaves the process."""
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("qdrant_memory_shared_add", {"text": SECRET}),
+        ("qdrant_memory_shared_update", {"id": "m1", "text": SECRET, "expected_version": "v1"}),
+        ("qdrant_memory_shared_delete", {"id": "m1", "expected_version": SECRET}),
+    ],
+    ids=["add", "update", "delete"],
+)
+def test_credentials_are_rejected_before_the_owner_is_contacted(monkeypatch, name, args):
+    """The provider screens every write before any request leaves the process."""
     from qdrant_memory import shared_client
 
     def unexpected_client(*_args, **_kwargs):
@@ -419,7 +436,7 @@ def test_credentials_are_rejected_before_the_owner_is_contacted(monkeypatch):
     monkeypatch.setattr(shared_client.httpx, "Client", unexpected_client)
     monkeypatch.setenv(TOKEN_ENV, "t" * 40)
     with started(settings()) as p:
-        result = call_tool(p, "qdrant_memory_shared_add", {"text": SECRET})
+        result = call_tool(p, name, args)
     assert result["error"]["type"] == "CredentialContentError"
     assert "QmemFixture" not in json.dumps(result)
 
@@ -542,6 +559,51 @@ def test_space_mismatch_turns_shared_writes_off(tmp_path, monkeypatch, caplog):
             assert names == ["qdrant_memory_add", "qdrant_memory_search"]
     assert caplog.text.count("grants another space") == 1
     assert service.tokens["hermes"] not in caplog.text
+
+
+def test_a_mismatch_turns_writes_off_for_every_session_of_the_process(tmp_path, monkeypatch):
+    """Sessions share one process writer; a second session must not misplace a record."""
+    monkeypatch.setattr(provider_module, "build_embedder", lambda *_args, **_kwargs: Embedder())
+    with owner_service(tmp_path / "owner") as service:
+        monkeypatch.setenv(TOKEN_ENV, service.tokens["hermes"])
+        names = spy(monkeypatch)
+        home = profile_home(settings(service.url, space_id="elsewhere", visibility="shared"))
+        sessions = []
+        try:
+            for session in ("a", "b"):
+                # No injected services, so both providers attach to one process writer.
+                p = QdrantMemoryProvider(
+                    plugin_context=SimpleNamespace(llm=LLM()), overrides=config()
+                )
+                sessions.append(p)
+                p.initialize(session, hermes_home=str(home))
+                assert p.wait_idle()
+            first, second = sessions
+            assert set(WRITE_TOOLS) <= {s["name"] for s in second.get_tool_schemas()}
+            result = call_tool(first, "qdrant_memory_shared_add", {"text": FACT})
+            assert result["error"]["type"] == "SharedSpaceMismatchError"
+
+            assert not {s["name"] for s in second.get_tool_schemas()} & set(WRITE_TOOLS)
+            later = call_tool(second, "qdrant_memory_shared_add", {"text": FACT + " B."})
+            assert later["error"]["type"] == "SharedSpaceMismatchError"
+            assert names == ["qdrant_memory_add", "qdrant_memory_search"]
+        finally:
+            for p in reversed(sessions):
+                p.shutdown()
+
+
+def test_the_verdict_belongs_to_one_credential(monkeypatch):
+    """Another credential for the same settings is a new target and is checked again."""
+    other = {"id": "m1", "space_id": "elsewhere", "visibility": "project"}
+    sent = recorder(monkeypatch, rows=(other,))
+    monkeypatch.setenv(TOKEN_ENV, "t" * 40)
+    with started(settings()) as p:
+        refused = call_tool(p, "qdrant_memory_shared_add", {"text": FACT})
+        assert refused["error"]["type"] == "SharedSpaceMismatchError"
+        monkeypatch.setenv(TOKEN_ENV, "u" * 40)
+        assert set(WRITE_TOOLS) <= {s["name"] for s in p.get_tool_schemas()}
+        call_tool(p, "qdrant_memory_shared_add", {"text": FACT})
+    assert [name for name, _ in sent] == ["qdrant_memory_add", "qdrant_memory_search"] * 2
 
 
 def test_unconfirmed_space_is_checked_again_on_the_next_add(monkeypatch):

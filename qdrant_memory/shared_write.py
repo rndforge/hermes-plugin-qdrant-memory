@@ -6,6 +6,7 @@ grant, so no tool argument can select them. The first add confirms that this gra
 the configured space.
 """
 
+import hashlib
 import logging
 import math
 import uuid
@@ -96,6 +97,15 @@ _UNUSABLE_ANSWER = (
     "applied. " + _RECALL_AGAIN + " before repeating it."
 )
 _WRITES_OFF = "Shared writes are now off until the operator fixes shared_write or its token."
+_VERIFIED = "verified"
+_MISMATCHED = "mismatched"
+
+# The space check judges the credential's grant, not one provider. Hermes builds a
+# provider, and so a SharedWriter, per session, and with the shared process writer every
+# session stays ready, so writers of one process share the verdict by target. The key
+# holds a digest of the credential, never the credential.
+_verdicts = {}
+_verdicts_lock = Lock()
 
 
 def _validate_bound(value, maximum, *, integer):
@@ -251,10 +261,7 @@ class SharedWriter:
         self._url = settings["url"]
         self._token_env = settings["token_env"]
         self._secret_reader = secret_reader
-        # The Owner's receipt names no space, so the first add checks the grant once.
-        self._state_lock = Lock()
-        self._verified = False
-        self._mismatched = False
+        # The Owner's receipt names no space, so the first add per process checks the grant.
 
     @classmethod
     def from_settings(cls, settings, *, secret_reader):
@@ -263,11 +270,26 @@ class SharedWriter:
             return None
         return cls(settings, secret_reader=secret_reader)
 
-    @property
-    def disabled(self):
-        """Report whether a space mismatch turned this writer off."""
-        with self._state_lock:
-            return self._mismatched
+    def disabled_for(self, token):
+        """Report whether a space mismatch turned writes with this credential off."""
+        return self._verdict(token) == _MISMATCHED
+
+    def _target(self, token):
+        """Identify the write target by its settings and a digest of the credential."""
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        return (self._url, self.space_id, self.visibility, digest)
+
+    def _verdict(self, token):
+        """Return this process's verdict for the target, or None while it is unchecked."""
+        with _verdicts_lock:
+            return _verdicts.get(self._target(token))
+
+    def _record(self, token, verdict):
+        """Store a verdict for the target; a mismatch is never downgraded."""
+        with _verdicts_lock:
+            key = self._target(token)
+            if _verdicts.get(key) != _MISMATCHED:
+                _verdicts[key] = verdict
 
     def token(self):
         """Resolve the credential in the caller's profile scope; None when unusable."""
@@ -280,7 +302,8 @@ class SharedWriter:
 
     def call(self, name, args):
         """Check one agent call locally, then send it with a fresh request ID."""
-        if self.disabled:
+        token = self.token()
+        if token is not None and self.disabled_for(token):
             return _error(
                 _MISMATCH,
                 "The configured credential's grant covers another shared space. " + _WRITES_OFF,
@@ -298,7 +321,6 @@ class SharedWriter:
                 "ValueError",
                 f"Text exceeds {self.max_text_chars} characters. Store one short fact per call.",
             )
-        token = self.token()
         if token is None:
             return _error(
                 "PermissionError", "The shared write credential is unavailable in this profile."
@@ -333,19 +355,16 @@ class SharedWriter:
 
     def _check_space(self, receipt, text, token):
         """Until one add is confirmed, compare the stored record with the configured space."""
-        with self._state_lock:
-            if self._verified:
-                return receipt
+        if self._verdict(token) == _VERIFIED:
+            return receipt
         row = self._find(receipt["id"], text, token)
         if row is None:
             # Unconfirmed, not refused: the next add checks again.
             return receipt
         if row.get("space_id") == self.space_id and row.get("visibility") == self.visibility:
-            with self._state_lock:
-                self._verified = True
+            self._record(token, _VERIFIED)
             return receipt
-        with self._state_lock:
-            self._mismatched = True
+        self._record(token, _MISMATCHED)
         logger.warning(
             "qdrant-memory shared_write credential grants another space than "
             "shared_write.space_id; shared writes are off until the operator fixes them"

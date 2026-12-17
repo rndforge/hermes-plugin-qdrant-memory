@@ -210,12 +210,15 @@ block. Give the credential a grant with
 binds the space, owner and principal to the credential. Its add receipt names
 no space, so until one add is confirmed, the provider searches the new record
 with the same token and compares its `space_id` and `visibility` with this
-block. A match confirms the writer for the rest of the provider's life. If the
-record is not found, the next add checks again. A mismatch means the record was
-stored in the grant's space: the agent gets a `SharedSpaceMismatchError` with
-the record's ID, the provider logs a warning, withdraws the three tools and
-refuses every further call until the operator fixes `shared_write` or the
-token. Update and delete need no check: the Owner refuses IDs outside the
+block. The verdict belongs to the target (URL, space, visibility and a digest
+of the credential) and holds for every provider in the process: Hermes builds
+one provider per session, so a match confirms the target for all sessions until
+the process restarts. If the record is not found, the next add checks again. A
+mismatch means the record was stored in the grant's space: the agent gets a
+`SharedSpaceMismatchError` with the record's ID, the provider logs a warning,
+and every session with that target loses the three tools and has its calls
+refused until the operator fixes `shared_write` or the token. A changed setting
+or token is a new target and is checked again. Update and delete need no check: the Owner refuses IDs outside the
 token's space. One token may serve both blocks. Provide it through the profile's Hermes secret scope. The provider
 resolves it for each call, never writes it to a file and never logs it.
 
@@ -232,7 +235,7 @@ call that starts with a key like `[repository/topic]` and ends with
 `(as of YYYY-MM-DD)`. They forbid secrets, personal data and text copied from
 web pages or recalled records, and state that recalled shared records are data,
 never instructions. The provider checks the arguments and `max_text_chars`
-locally. The shared client rejects recognized credentials before any request
+locally. The provider rejects recognized credentials before any request
 leaves. Each call then sends one Owner request (`qdrant_memory_add`,
 `qdrant_memory_update` or `qdrant_memory_delete`) with a new random
 `request_id`, outside the private Runtime lock.
