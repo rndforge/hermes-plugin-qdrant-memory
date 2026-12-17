@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add opt-in [explicit shared writes](docs/shared-memory/README.md#native-provider-explicit-writes-to-one-shared-space)
+  for the Native Provider. A `shared_write` block names one `shared` or
+  `project` space; the agent adds, updates or deletes one fact at a time with
+  `qdrant_memory_shared_add`, `qdrant_memory_shared_update` and
+  `qdrant_memory_shared_delete` through the Owner. Only explicit tool calls by
+  the profile's default user write; extraction, prefetch and session end never do.
+
 - Require uncompressed responses from remote Qdrant REST endpoints before
   reading their bodies. The best-effort server compatibility check uses the
   same response policy. Embedded storage and gRPC data operations are unchanged.

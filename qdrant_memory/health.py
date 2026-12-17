@@ -56,7 +56,7 @@ def _explicit(values):
     }
     for key, val in values.items():
         default = DEFAULTS.get(key)
-        if key == "shared_read" and val:
+        if key in {"shared_read", "shared_write"} and val:
             return True
         if key in DEFAULTS and not isinstance(default, dict):
             return True
