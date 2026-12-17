@@ -2,14 +2,10 @@
 
 import argparse
 import json
-import subprocess
-import sys
-from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
-import utils
 from qdrant_client import QdrantClient
 
 from qdrant_memory import cli
@@ -17,7 +13,7 @@ from qdrant_memory.config import load_config
 from qdrant_memory.ownership import WriterBusyError, WriterLease
 from qdrant_memory.provider import QdrantMemoryProvider
 
-from .helpers import LLM, Embedder, config
+from .helpers import LLM, Embedder, config, lease_refused_in_child_process
 
 
 @pytest.mark.parametrize("mode", ["embedded", "server", "cloud"])
@@ -84,31 +80,7 @@ def test_active_provider_excludes_second_runtime_before_service_access(tmp_path,
 
         # Exercise the actual OS lock in another process, independently of
         # Runtime.lock and of the embedded Qdrant engine's own storage lock.
-        child = """
-import json, sys
-sys.path[:0] = sys.argv[3:]
-from qdrant_memory.ownership import WriterBusyError, WriterLease
-try:
-    lease = WriterLease.for_config(sys.argv[1], json.loads(sys.argv[2]))
-except WriterBusyError:
-    sys.exit(23)
-lease.close()
-sys.exit(24)
-"""
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                child,
-                str(tmp_path),
-                json.dumps(owner.cfg),
-                str(Path(__file__).resolve().parents[1]),
-                str(Path(utils.__file__).resolve().parent),
-            ],
-            timeout=10,
-            check=False,
-        )
-        assert completed.returncode == 23
+        assert lease_refused_in_child_process(tmp_path, owner.cfg)
     finally:
         release.set()
         thread.join(10)

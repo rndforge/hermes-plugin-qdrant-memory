@@ -161,8 +161,10 @@ Restart replay covers admitted work. Pre-compression checkpoints durably archive
 host-filtered direct user/assistant evidence before compression.
 
 The local OS lease excludes cooperating writers sharing one profile destination,
-including a retiring worker. Different profile homes do not share that lease,
-even if they target the same collection. Run only one writer per destination
+including a retiring worker. Providers of one profile and configuration in one
+process attach to the lease holder instead of taking a second lease. A provider
+with another configuration still needs its own lease. Different profile homes do
+not share that lease, even if they target the same collection. Run only one writer per destination
 across all profiles and hosts, and stop all writers before maintenance. The lease
 does not provide distributed coordination or make shared absolute storage paths
 safe.
