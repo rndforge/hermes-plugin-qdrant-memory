@@ -54,7 +54,12 @@ the plugin discards queued jobs, and durable work remains available for recovery
 An in-flight network call cannot be forcibly cancelled. Timeout raises an explicit
 error, and the worker retains its writer lease and connections until it exits.
 The plugin refuses a replacement provider or a mutating maintenance CLI for that
-profile destination while the old worker owns the lease. Profile lease files live
+profile destination while the old worker owns the lease. Sessions of one Hermes
+process share one writer when they use the same profile and configuration. The
+lease stays held until the last of them shuts down. A session's shutdown can wait
+for another session's extraction and then time out. After a configuration or
+credential change, new sessions get `writer_busy` until the older sessions end.
+Restart the gateway to switch at once. Profile lease files live
 under `HERMES_HOME`. An account-level lock under `~/.qdrant-memory-owners`
 serializes destination enrollment on one machine and gives a protected
 destination exclusive access. Neither lock coordinates ordinary writes between

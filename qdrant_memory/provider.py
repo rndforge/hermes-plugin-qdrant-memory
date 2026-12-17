@@ -14,6 +14,7 @@ from threading import Condition, RLock
 
 from agent.memory_provider import MemoryProvider, spawn_context_thread
 
+from . import process_writer
 from .config import active_home, ledger_namespace, load_config
 from .config_schema import get_config_schema, save_config
 from .context_budget import MIXED_CONTEXT_CHARS, PRIVATE_MIXED_CHARS, fit_records
@@ -153,6 +154,8 @@ class QdrantMemoryProvider(MemoryProvider):
         self._owned_client = None
         self._owned_embedder = None
         self._writer_lease = None
+        self._writer = None
+        self._opened_writer = False
 
     def _close_injected_dependencies(self):
         """Close injected clients only after successful activation or final shutdown."""
@@ -247,6 +250,8 @@ class QdrantMemoryProvider(MemoryProvider):
         self._resources = None
         self._worker = None
         self._writer_lease = None
+        self._writer = None
+        self._opened_writer = False
 
     def _dispose_resources(self, *, final_state, failure_code=None, failure_type=None):
         """Close one initialization attempt, retaining ownership when cleanup fails."""
@@ -263,7 +268,9 @@ class QdrantMemoryProvider(MemoryProvider):
             if self._state == "READY":
                 self._state = "STOPPING"
             owned = (self._native_owner, self._resources, self._writer_lease)
-            runtime = getattr(self, "runtime", None)
+            # Another session's extraction can hold a shared Runtime's lock for the
+            # whole event; the shared writer takes it itself for the final close.
+            runtime = getattr(self, "runtime", None) if self._writer is None else None
 
         cleanup_type = self._close_owned_resources(owned, runtime, final_state)
         return self._finish_disposal(final_state, cleanup_type, failure_code, failure_type)
@@ -359,6 +366,8 @@ class QdrantMemoryProvider(MemoryProvider):
         except BaseException as exc:
             self._fail_initialization(exc)
             raise
+        if self._opened_writer:
+            self._writer.publish()
 
     def _begin_initialization(self, session_id):
         """Enter INITIALIZING and reset attempt state, or return None when already ready."""
@@ -388,6 +397,8 @@ class QdrantMemoryProvider(MemoryProvider):
             self._owned_client = None
             self._owned_embedder = None
             self._writer_lease = None
+            self._writer = None
+            self._opened_writer = False
             self._resources = _RetryableExitStack()
             return self._resources
 
@@ -411,24 +422,62 @@ class QdrantMemoryProvider(MemoryProvider):
         """Load the profile, refuse interrupted destructive work and open services."""
         self.home = kwargs.get("hermes_home") or str(active_home())
         self.cfg = load_config(self.home, self.overrides)
-        self._bind_shared_recall(resources)
-        self.session_id = session_id
         from .native_owner import load_native_settings
 
         owner_settings = load_native_settings(self.home, self.cfg.get("native_owner"))
+        if self._shares_writer(owner_settings):
+            self._attach_writer(resources)
+        self._bind_shared_recall(resources)
+        self.session_id = session_id
         self._primary = kwargs.get("agent_context", "primary") == "primary"
         self.default_scope = Scope(**self.cfg["scope"])
         self._scopes[session_id] = Scope(
             str(kwargs.get("user_id") or self.default_scope.user_id),
             self.default_scope.agent_id,
         )
-        self._open_writer_lease(owner_settings)
-        local_llm = self._open_local_llm(resources)
-        self._open_embedder(resources)
-        pending_reset = self._open_ledger(resources)
-        self._open_client(resources)
-        self._open_store(resources, pending_reset)
+        if self._writer is not None and not self._opened_writer:
+            self._bind_writer_services(session_id)
+            return owner_settings, None
+        lease = self._open_writer_lease(owner_settings)
+        if self._writer is None:
+            self._writer_lease = lease
+            services = resources
+        else:
+            services = _RetryableExitStack()
+            self._writer.own(lease, services)
+        local_llm = self._open_local_llm(services)
+        self._open_embedder(services)
+        pending_reset = self._open_ledger(services)
+        self._open_client(services)
+        self._open_store(services, pending_reset)
         return owner_settings, local_llm
+
+    def _shares_writer(self, owner_settings):
+        """Report whether this provider may share its destination's process writer."""
+        # A Native Owner binds one provider's scope and loopback port, and injected
+        # services belong to the provider that received them.
+        return (
+            owner_settings is None
+            and self._injected_client is None
+            and self._injected_embedder is None
+        )
+
+    def _attach_writer(self, resources):
+        """Attach to the process writer, detaching as this attempt's last cleanup step."""
+        key = process_writer.writer_key(self.home, self.cfg)
+        self._writer, self._opened_writer = process_writer.attach(
+            key, self, lambda: self._queue("recover", None)
+        )
+        resources.callback(self._writer.release, self)
+
+    def _bind_writer_services(self, session_id):
+        """Use the shared writer's services and load this session's transcript state."""
+        # The opener refused interrupted scoped deletes and resumed authorized resets.
+        # No new intent can appear meanwhile: only the CLI writes one, under the lease.
+        writer = self._writer
+        self.embedder, self.ledger, self.store = writer.embedder, writer.ledger, writer.store
+        self.runtime, self.client = writer.runtime, writer.store.client
+        self._load_transcript_state(session_id)
 
     def _open_local_llm(self, resources):
         """Open the explicit guarded transport without inheriting host LLM credentials."""
@@ -476,10 +525,10 @@ class QdrantMemoryProvider(MemoryProvider):
         resources.callback(self._shared_recall.close)
 
     def _open_writer_lease(self, owner_settings):
-        """Acquire the destination writer lease, declaring a registered policy."""
+        """Acquire and return the destination writer lease, declaring a registered policy."""
         destination = (owner_settings or {}).get("document", {}).get("destination")
         policy = {"destination_policy": destination} if destination is not None else {}
-        self._writer_lease = WriterLease.for_config(self.home, self.cfg, **policy)
+        return WriterLease.for_config(self.home, self.cfg, **policy)
 
     def _open_embedder(self, resources):
         """Build or adopt the embedder, owning its close only when this attempt built it."""
@@ -538,23 +587,21 @@ class QdrantMemoryProvider(MemoryProvider):
             store.initialize()
         self._load_transcript_state()
 
-    def _load_transcript_state(self):
+    def _load_transcript_state(self, session_id=None):
         """Reload unattributed sessions, provenance and authorship from the ledger."""
         self._unattributed_sessions = self.ledger.unattributed_sessions()
         self._blocked_sessions.update(self._unattributed_sessions)
-        self.ledger.invalidate_transcript_history()
+        self.ledger.invalidate_transcript_history(session_id)
         self._provenance = self.ledger.session_provenance()
         self._authors = {key: value["authors"] for key, value in self._provenance.items()}
 
     def _start_services(self, session_id, owner_settings, local_llm):
         """Create the runtime, optionally the native Owner, then start the worker."""
-        self.runtime = Runtime(
-            self.cfg,
-            self.store,
-            self.ledger,
-            Extractor(self.context.llm if local_llm is None else local_llm, self.cfg["llm"]),
-            stop_requested=self._stop_requested,
-        )
+        if self._writer is None:
+            self.runtime = self._new_runtime(local_llm, self._stop_requested)
+        elif self._opened_writer:
+            self.runtime = self._new_runtime(local_llm, self._writer.stop_requested)
+            self._writer.bind(self.embedder, self.ledger, self.store, self.runtime)
         if owner_settings is not None:
             self._start_native_owner(session_id, owner_settings)
         with self._condition:
@@ -565,6 +612,16 @@ class QdrantMemoryProvider(MemoryProvider):
         worker.start()
         if self._native_owner is not None:
             self._native_owner.start()
+
+    def _new_runtime(self, local_llm, stop_requested):
+        """Build the destination Runtime around this provider's extractor."""
+        return Runtime(
+            self.cfg,
+            self.store,
+            self.ledger,
+            Extractor(self.context.llm if local_llm is None else local_llm, self.cfg["llm"]),
+            stop_requested=stop_requested,
+        )
 
     def _start_native_owner(self, session_id, owner_settings):
         """Refuse failed work, then bind the native Owner scope for this session."""
@@ -748,12 +805,14 @@ class QdrantMemoryProvider(MemoryProvider):
 
     def _run_job(self, kind, value):
         """Run recovery, event preparation or generation-checked background recall."""
-        if kind == "recover":
-            self._run_recovery()
-        elif kind == "event":
-            self._run_event(value)
-        else:
-            self._run_recall(value)
+        # A shared Runtime checks this provider's drain deadline, not another one's.
+        with process_writer.stop_check(self._stop_requested):
+            if kind == "recover":
+                self._run_recovery()
+            elif kind == "event":
+                self._run_event(value)
+            else:
+                self._run_recall(value)
 
     def _run_recovery(self):
         """Replay durable work and block the native Owner when it cannot finish."""
@@ -1134,6 +1193,10 @@ class QdrantMemoryProvider(MemoryProvider):
             parent = kwargs.get("parent_session_id")
             reset = kwargs.get("reset")
             continuation = parent and parent != new_session_id and not reset
+            if self._writer is not None:
+                self._adopt_session(new_session_id)
+                if continuation:
+                    self._adopt_session(parent)
             self._switch_provenance(new_session_id, kwargs, parent, reset, continuation)
             if continuation:
                 self._inherit_session_state(new_session_id, parent)
@@ -1146,6 +1209,23 @@ class QdrantMemoryProvider(MemoryProvider):
                     self._unattributed_sessions.discard(new_session_id)
             self._cache.clear()
             self._invalidate_generations()
+
+    def _adopt_session(self, session):
+        """Reload a session another provider may have served and mark its history unknown."""
+        # The current session is the only one this provider has observed throughout.
+        if session == self.session_id:
+            return
+        value = self.ledger.session_provenance(session).get(session)
+        if value is None:
+            self._provenance.pop(session, None)
+            self._authors.pop(session, None)
+        else:
+            value["history_known"] = False
+            self._provenance[session] = value
+            self._authors[session] = value["authors"]
+        if session in self.ledger.unattributed_sessions():
+            self._unattributed_sessions.add(session)
+            self._blocked_sessions.add(session)
 
     def _switch_provenance(self, new_session_id, kwargs, parent, reset, continuation):
         """Rewrite session provenance, quarantining both sessions when it fails."""
@@ -1331,7 +1411,7 @@ class QdrantMemoryProvider(MemoryProvider):
             runtime = self.runtime
             session = kwargs.get("session_id") or self.session_id
         try:
-            with runtime.lock:
+            with process_writer.stop_check(self._stop_requested), runtime.lock:
                 with self._condition:
                     self._require_ready_locked()
                 if self._native_owner is not None:
