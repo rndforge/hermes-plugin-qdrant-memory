@@ -3,9 +3,14 @@
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from qdrant_memory.config import active_home
+from qdrant_memory.provider import QdrantMemoryProvider
+
+from .helpers import LLM, Embedder, config
 from .test_provider import provider
 
 
@@ -126,5 +131,39 @@ def test_host_shutdown_reports_turns_not_yet_admitted_to_provider(tmp_path, monk
     restarted = provider(tmp_path)
     try:
         assert sum(restarted.ledger.stats()["events"].values()) == 0
+    finally:
+        restarted.shutdown()
+
+
+def test_concurrent_host_sessions_each_get_memory(monkeypatch):
+    """Give every gateway session its own manager and provider, and each one memory."""
+    manager_type = _memory_manager_class()
+    # Hermes refuses hooks from a profile other than the one a provider was bound to.
+    home = active_home()
+    monkeypatch.setattr(
+        "qdrant_memory.provider.build_embedder", lambda *_args, **_kwargs: Embedder()
+    )
+    sessions = ("host-session-a", "host-session-b")
+    managers, providers = [], []
+    for session in sessions:
+        memory = QdrantMemoryProvider(plugin_context=SimpleNamespace(llm=LLM()), overrides=config())
+        manager = manager_type()
+        manager.add_provider(memory)
+        manager.initialize_all(session_id=session, hermes_home=str(home))
+        managers.append(manager)
+        providers.append(memory)
+    try:
+        assert [memory.lifecycle_state for memory in providers] == ["READY", "READY"]
+        for manager, session in zip(managers, sessions, strict=True):
+            manager.sync_all(
+                f"Remember that {session} deploys to Singapore.", "Noted.", session_id=session
+            )
+    finally:
+        for manager in managers:
+            manager.shutdown_all()
+
+    restarted = provider(home)
+    try:
+        assert restarted.ledger.stats()["events"]["COMMITTED"] == 2
     finally:
         restarted.shutdown()

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Give every concurrent Hermes session memory. Sessions of one profile and
+  configuration in one gateway process now share one writer. Before, every
+  session after the first failed with `writer_busy` until the first one ended.
+- Close a shared writer when its last session shuts down, the lease last. Another
+  process or configuration, a Native Owner and injected services keep an
+  exclusive writer and still get `writer_busy`.
+- Invalidate transcript history only for the attaching session. A remaining
+  session immediately replays work that another session's drain deadline deferred.
+
 ## 0.8.0 (candidate)
 
 - Require uncompressed responses from remote Qdrant REST endpoints before
