@@ -8,6 +8,8 @@
   `qdrant_memory_shared_add`, `qdrant_memory_shared_update` and
   `qdrant_memory_shared_delete` through the Owner. Only explicit tool calls by
   the profile's default user write; extraction, prefetch and session end never do.
+  The first add checks that the credential's grant is the configured space and
+  turns shared writes off on a mismatch.
 
 - Require uncompressed responses from remote Qdrant REST endpoints before
   reading their bodies. The best-effort server compatibility check uses the

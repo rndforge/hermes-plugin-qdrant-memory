@@ -143,6 +143,7 @@ class QdrantMemoryProvider(MemoryProvider):
         self._stop_at = None
         self._shared_recall = None
         self._shared_writer = None
+        self._shared_write_warned = False
         self._native_owner = None
         self._resources = None
         self._state = "NEW"
@@ -417,9 +418,7 @@ class QdrantMemoryProvider(MemoryProvider):
         self.home = kwargs.get("hermes_home") or str(active_home())
         self.cfg = load_config(self.home, self.overrides)
         self._bind_shared_recall(resources)
-        self._shared_writer = SharedWriter.from_settings(
-            self.cfg.get("shared_write"), secret_reader=secret
-        )
+        self._bind_shared_write()
         self.session_id = session_id
         from .native_owner import load_native_settings
 
@@ -482,6 +481,21 @@ class QdrantMemoryProvider(MemoryProvider):
 
         self._shared_recall = SharedRecall(shared_read, secret_reader=secret)
         resources.callback(self._shared_recall.close)
+
+    def _bind_shared_write(self):
+        """Create the optional shared writer; warn when shared recall cannot show its space."""
+        self._shared_writer = SharedWriter.from_settings(
+            self.cfg.get("shared_write"), secret_reader=secret
+        )
+        if self._shared_writer is None:
+            return
+        shared_read = self.cfg.get("shared_read") or {}
+        spaces = shared_read.get("spaces", []) if shared_read.get("enabled", False) else []
+        if all(item["space_id"] != self._shared_writer.space_id for item in spaces):
+            logger.warning(
+                "qdrant-memory shared_write.space_id is not an enabled shared_read space; "
+                "the agent cannot recall the memory_id and version that update and delete need"
+            )
 
     def _open_writer_lease(self, owner_settings):
         """Acquire the destination writer lease, declaring a registered policy."""
@@ -1326,7 +1340,7 @@ class QdrantMemoryProvider(MemoryProvider):
         return result
 
     def _offered_shared_writer(self):
-        """Return the configured shared writer when its credential resolves, else None.
+        """Return the shared writer when its credential resolves and it is not off, else None.
 
         Hermes routes tool names from the schemas it reads in add_provider, before
         initialize (agent/agent_init.py::_init_memory and MemoryManager.add_provider at
@@ -1339,7 +1353,7 @@ class QdrantMemoryProvider(MemoryProvider):
         if not bound:
             settings = load_config(active_home(), self.overrides, resolve_secrets=False)
             writer = SharedWriter.from_settings(settings.get("shared_write"), secret_reader=secret)
-        if writer is None:
+        if writer is None or writer.disabled:
             return None
         try:
             available = writer.token() is not None
@@ -1348,10 +1362,13 @@ class QdrantMemoryProvider(MemoryProvider):
             # process reads a credential outside any profile scope.
             available = False
         if not available:
-            logger.warning(
-                "qdrant-memory shared_write is enabled but its credential is unavailable; "
-                "the shared write tools are not offered"
-            )
+            with self._condition:
+                warn, self._shared_write_warned = not self._shared_write_warned, True
+            if warn:
+                logger.warning(
+                    "qdrant-memory shared_write is enabled but its credential is unavailable; "
+                    "the shared write tools are not offered"
+                )
             return None
         return writer
 
