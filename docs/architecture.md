@@ -54,6 +54,19 @@ the retiring worker on the same profile destination. Cleanup holds the runtime l
 so foreground tool calls cannot race connection closure.
 During failed initialization, the plugin closes created resources immediately.
 
+Hermes builds one provider per session. Providers of one profile home and
+effective configuration in one process share one writer. The first provider takes
+the lease and opens the Ledger, store and Runtime. Later providers attach to them.
+The last provider to shut down closes them, the lease last. Each provider keeps its
+own worker, queue, session state and drain deadline. `Runtime.lock` serializes
+their durable work, so the destination keeps one Runtime and one writer. All
+attached sessions extract through the opening provider's model client. A provider
+that detaches asks a remaining one to replay work its deadline deferred. An
+attaching provider invalidates transcript history only for its own session. After
+a switch to any other session, historical attribution is incomplete until the
+host resets it. A Native Owner or an injected client or embedder keeps an
+exclusive writer.
+
 The OS lease is local process coordination, not a distributed lock contract. It
 does not establish exclusion across separate profile homes on the same machine or
 writers on other machines, or make shared absolute storage paths safe. Run one

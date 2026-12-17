@@ -270,16 +270,18 @@ class Ledger:
         )
         return value
 
-    def invalidate_transcript_history(self):
+    def invalidate_transcript_history(self, session_id=None):
         """Require fresh host reset evidence after a provider ownership change.
 
         The host may retain messages despite a failed callback or process interruption,
         so durable observed authors alone cannot certify complete resumed history.
+        A ``session_id`` limits the reset to the one session that changed hands.
         """
         with self.lock, self.db:
             self.db.execute(
-                "UPDATE session_provenance SET history_known=0 WHERE collection=?",
-                (self.collection,),
+                "UPDATE session_provenance SET history_known=0 WHERE collection=?"
+                + (" AND session_id=?" if session_id is not None else ""),
+                (self.collection, session_id) if session_id is not None else (self.collection,),
             )
 
     def record_session_author(self, session_id, user_id, explicit=False, *, history_known=None):

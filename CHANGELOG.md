@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Give every concurrent Hermes session memory. Sessions of one profile and
+  configuration in one gateway process now share one writer. Before, every
+  session after the first failed with `writer_busy` until the first one ended.
+- Close a shared writer when its last session shuts down, the lease last. Another
+  process or configuration, a Native Owner and injected services keep an
+  exclusive writer and still get `writer_busy`.
+- Invalidate transcript history only for the attaching session. A remaining
+  session immediately replays work that another session's drain deadline deferred.
+
 - Raise the hashed quality-evaluation lock to `opentelemetry-api==1.45.2`,
   fixing GHSA-mf5v-w3w3-f6cg / CVE-2026-126360 (quadratic traceparent parsing).
 

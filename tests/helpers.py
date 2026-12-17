@@ -120,3 +120,40 @@ def runtime(home, client=None, cfg=None, llm=None, ledger_namespace=None):
         Ledger(home, ledger_namespace or store.collection),
         Extractor(llm or LLM(), cfg["llm"]),
     )
+
+
+def lease_refused_in_child_process(home, cfg):
+    """Report whether another process is refused the destination's writer lease."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import utils
+
+    child = """
+import json, sys
+sys.path[:0] = sys.argv[3:]
+from qdrant_memory.ownership import WriterBusyError, WriterLease
+try:
+    lease = WriterLease.for_config(sys.argv[1], json.loads(sys.argv[2]))
+except WriterBusyError:
+    sys.exit(23)
+lease.close()
+sys.exit(24)
+"""
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child,
+            str(home),
+            json.dumps(cfg),
+            str(Path(__file__).resolve().parents[1]),
+            str(Path(utils.__file__).resolve().parent),
+        ],
+        timeout=10,
+        check=False,
+    )
+    assert completed.returncode in {23, 24}
+    return completed.returncode == 23
