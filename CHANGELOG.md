@@ -8,6 +8,8 @@
   `qdrant_memory_shared_add`, `qdrant_memory_shared_update` and
   `qdrant_memory_shared_delete` through the Owner. Only explicit tool calls by
   the profile's default user write; extraction, prefetch and session end never do.
+  The first add checks that the credential's grant is the configured space and
+  turns shared writes off on a mismatch.
 - Give every concurrent Hermes session memory. Sessions of one profile and
   configuration in one gateway process now share one writer. Before, every
   session after the first failed with `writer_busy` until the first one ended.
